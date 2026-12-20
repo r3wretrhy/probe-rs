@@ -55,12 +55,14 @@ impl FlashProperties {
     /// Returns information about the page that contains `address`, or `None` if the address
     /// is outside the flash range.
     pub fn page_info(&self, address: u64) -> Option<PageInfo> {
-        if !self.address_range.contains(&address) {
+        if !self.address_range.contains(&address) || self.page_size == 0 {
             return None;
         }
 
+        let offset = address - self.address_range.start;
+
         Some(PageInfo {
-            base_address: address - (address % self.page_size as u64),
+            base_address: address - (offset % self.page_size as u64),
             size: self.page_size,
         })
     }
@@ -97,7 +99,7 @@ impl FlashProperties {
     pub fn iter_pages(&self) -> impl Iterator<Item = PageInfo> + '_ {
         let mut addr = self.address_range.start;
         std::iter::from_fn(move || {
-            if addr >= self.address_range.end {
+            if self.page_size == 0 || addr >= self.address_range.end {
                 return None;
             }
 
@@ -105,7 +107,7 @@ impl FlashProperties {
                 base_address: addr,
                 size: self.page_size,
             };
-            addr += self.page_size as u64;
+            addr = addr.saturating_add(self.page_size as u64);
             Some(page)
         })
     }
@@ -121,5 +123,43 @@ impl Default for FlashProperties {
             erase_sector_timeout: 0,
             sectors: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_info_uses_offset_from_address_range_start() {
+        let props = FlashProperties {
+            address_range: 0x100..0x500,
+            page_size: 0x200,
+            ..Default::default()
+        };
+
+        let pages: Vec<_> = props.iter_pages().collect();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].base_address, 0x100);
+        assert_eq!(pages[1].base_address, 0x300);
+
+        assert_eq!(props.page_info(0x100), Some(pages[0]));
+        assert_eq!(props.page_info(0x2ff), Some(pages[0]));
+        assert_eq!(props.page_info(0x300), Some(pages[1]));
+        assert_eq!(props.page_info(0x4ff), Some(pages[1]));
+        assert_eq!(props.page_info(0x0ff), None);
+        assert_eq!(props.page_info(0x500), None);
+    }
+
+    #[test]
+    fn zero_page_size_does_not_panic_or_loop() {
+        let props = FlashProperties {
+            address_range: 0x0..0x100,
+            page_size: 0,
+            ..Default::default()
+        };
+
+        assert_eq!(props.page_info(0x10), None);
+        assert_eq!(props.iter_pages().count(), 0);
     }
 }
