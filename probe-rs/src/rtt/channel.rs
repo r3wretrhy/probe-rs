@@ -124,31 +124,26 @@ impl RttChannelBuffer {
         ptr: u64,
         buffer_ptr: u64,
     ) -> Result<(), Error> {
-        match self {
-            RttChannelBuffer::Buffer32(h32) => {
-                memory.write_word_32(
-                    ptr + h32.write_buffer_ptr_offset() as u64,
-                    buffer_ptr.try_into().unwrap(),
-                )?;
-            }
-            RttChannelBuffer::Buffer64(h64) => {
-                memory.write_word_64(ptr + h64.write_buffer_ptr_offset() as u64, buffer_ptr)?;
-            }
+        // `WrOff` is an `unsigned int` in SEGGER RTT, so it stays 32 bits on LP64.
+        // A 64-bit store is misaligned here and overwrites `RdOff`.
+        let offset = match self {
+            RttChannelBuffer::Buffer32(h32) => h32.write_buffer_ptr_offset(),
+            RttChannelBuffer::Buffer64(h64) => h64.write_buffer_ptr_offset(),
         };
+        memory.write_word_32(ptr + offset as u64, buffer_ptr.try_into().unwrap())?;
         Ok(())
     }
 
     fn write_read_buffer_ptr_operation(&self, ptr: u64, buffer_ptr: u64) -> Operation<'_> {
-        match self {
-            RttChannelBuffer::Buffer32(h32) => Operation::new(
-                ptr + h32.read_buffer_ptr_offset() as u64,
-                OperationKind::WriteWord32(buffer_ptr.try_into().unwrap()),
-            ),
-            RttChannelBuffer::Buffer64(h64) => Operation::new(
-                ptr + h64.read_buffer_ptr_offset() as u64,
-                OperationKind::WriteWord64(buffer_ptr),
-            ),
-        }
+        // `RdOff` is an `unsigned int` too. A 64-bit store clears the `Flags` word after it.
+        let offset = match self {
+            RttChannelBuffer::Buffer32(h32) => h32.read_buffer_ptr_offset(),
+            RttChannelBuffer::Buffer64(h64) => h64.read_buffer_ptr_offset(),
+        };
+        Operation::new(
+            ptr + offset as u64,
+            OperationKind::WriteWord32(buffer_ptr.try_into().unwrap()),
+        )
     }
 
     pub fn read_flags(&self, memory: &mut impl MemoryInterface, ptr: u64) -> Result<u64, Error> {
@@ -671,5 +666,235 @@ impl TryFrom<u64> for ChannelMode {
                 "The channel mode flags are invalid: {value}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::config::{MemoryRegion, RamRegion};
+    use crate::rtt::{Rtt, RttTarget};
+    use crate::{Error as ProbeError, MemoryInterface};
+
+    /// Flat little-endian memory. A 64-bit store really writes eight bytes, the way an
+    /// AArch64 `STR` does, so a too-wide RTT offset update shows up in the next field.
+    struct FlatMemory {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl FlatMemory {
+        fn new(base: u64, len: usize) -> Self {
+            Self {
+                base,
+                bytes: vec![0; len],
+            }
+        }
+
+        fn index(&self, address: u64, len: usize) -> Result<usize, ProbeError> {
+            let start = address.checked_sub(self.base).ok_or_else(|| {
+                ProbeError::Other(format!("address {address:#x} is below the buffer"))
+            })?;
+            let end = start
+                .checked_add(len as u64)
+                .ok_or_else(|| ProbeError::Other("length overflow".into()))?;
+            if end > self.bytes.len() as u64 {
+                return Err(ProbeError::Other(format!(
+                    "address {address:#x} len {len} is outside the buffer"
+                )));
+            }
+            Ok(start as usize)
+        }
+
+        fn read_bytes(&self, address: u64, data: &mut [u8]) -> Result<(), ProbeError> {
+            let start = self.index(address, data.len())?;
+            data.copy_from_slice(&self.bytes[start..start + data.len()]);
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<(), ProbeError> {
+            let start = self.index(address, data.len())?;
+            self.bytes[start..start + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn read_words<const N: usize, T: Copy>(
+            &self,
+            address: u64,
+            data: &mut [T],
+            from_le: impl Fn([u8; N]) -> T,
+        ) -> Result<(), ProbeError> {
+            for (index, word) in data.iter_mut().enumerate() {
+                let mut bytes = [0u8; N];
+                self.read_bytes(address + (index * N) as u64, &mut bytes)?;
+                *word = from_le(bytes);
+            }
+            Ok(())
+        }
+
+        fn write_words<const N: usize>(
+            &mut self,
+            address: u64,
+            words: impl Iterator<Item = [u8; N]>,
+        ) -> Result<(), ProbeError> {
+            for (index, word) in words.enumerate() {
+                self.write_bytes(address + (index * N) as u64, &word)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl MemoryInterface for FlatMemory {
+        fn supports_native_64bit_access(&mut self) -> bool {
+            false
+        }
+
+        fn read_64(&mut self, address: u64, data: &mut [u64]) -> Result<(), ProbeError> {
+            self.read_words(address, data, u64::from_le_bytes)
+        }
+
+        fn read_32(&mut self, address: u64, data: &mut [u32]) -> Result<(), ProbeError> {
+            self.read_words(address, data, u32::from_le_bytes)
+        }
+
+        fn read_16(&mut self, address: u64, data: &mut [u16]) -> Result<(), ProbeError> {
+            self.read_words(address, data, u16::from_le_bytes)
+        }
+
+        fn read_8(&mut self, address: u64, data: &mut [u8]) -> Result<(), ProbeError> {
+            self.read_bytes(address, data)
+        }
+
+        fn write_64(&mut self, address: u64, data: &[u64]) -> Result<(), ProbeError> {
+            self.write_words(address, data.iter().copied().map(u64::to_le_bytes))
+        }
+
+        fn write_32(&mut self, address: u64, data: &[u32]) -> Result<(), ProbeError> {
+            self.write_words(address, data.iter().copied().map(u32::to_le_bytes))
+        }
+
+        fn write_16(&mut self, address: u64, data: &[u16]) -> Result<(), ProbeError> {
+            self.write_words(address, data.iter().copied().map(u16::to_le_bytes))
+        }
+
+        fn write_8(&mut self, address: u64, data: &[u8]) -> Result<(), ProbeError> {
+            self.write_bytes(address, data)
+        }
+
+        fn supports_8bit_transfers(&self) -> Result<bool, ProbeError> {
+            Ok(true)
+        }
+
+        fn flush(&mut self) -> Result<(), ProbeError> {
+            Ok(())
+        }
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn get_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// SEGGER's channel descriptor keeps `WrOff`, `RdOff` and `Flags` as `unsigned int`.
+    /// On an LP64 target those fields are still 32 bits, packed after the two pointers.
+    #[test]
+    fn sixty_four_bit_channels_update_offsets_without_clobbering_the_next_field() {
+        let descriptor = std::mem::size_of::<RttChannelBufferInner<u64>>();
+        let write_at = std::mem::offset_of!(RttChannelBufferInner<u64>, write_offset);
+        let read_at = std::mem::offset_of!(RttChannelBufferInner<u64>, read_offset);
+        let flags_at = std::mem::offset_of!(RttChannelBufferInner<u64>, flags);
+        let buffer_at = std::mem::offset_of!(RttChannelBufferInner<u64>, buffer_start_pointer);
+        let size_at = std::mem::offset_of!(RttChannelBufferInner<u64>, size_of_buffer);
+        assert_eq!(descriptor, 32);
+        assert_eq!((write_at, read_at, flags_at, size_at), (20, 24, 28, 16));
+
+        const BASE: u64 = 0x2000_0000;
+        const UP_DATA: u64 = 0x2000_1000;
+        const DOWN_DATA: u64 = 0x2000_1100;
+        let header = Rtt::control_block_size();
+        let up_desc = header;
+        let down_desc = header + descriptor;
+
+        let mut memory = FlatMemory::new(BASE, 0x2000);
+        memory.bytes[..Rtt::RTT_ID.len()].copy_from_slice(&Rtt::RTT_ID);
+        put_u32(&mut memory.bytes, Rtt::RTT_ID.len(), 1); // max up
+        put_u32(&mut memory.bytes, Rtt::RTT_ID.len() + 4, 1); // max down
+
+        // Up channel has four bytes waiting. Mode is BlockIfFull, which lives in Flags.
+        put_u64(&mut memory.bytes, up_desc + buffer_at, UP_DATA);
+        put_u32(&mut memory.bytes, up_desc + size_at, 32); // SizeOfBuffer
+        put_u32(&mut memory.bytes, up_desc + write_at, 4);
+        put_u32(&mut memory.bytes, up_desc + read_at, 0);
+        put_u32(
+            &mut memory.bytes,
+            up_desc + flags_at,
+            ChannelMode::BlockIfFull as u32,
+        );
+        let up_data_index = (UP_DATA - BASE) as usize;
+        memory.bytes[up_data_index..up_data_index + 4].copy_from_slice(&[0xA1, 0xA2, 0xA3, 0xA4]);
+
+        // Down channel is empty, with the target's read offset parked at 7.
+        put_u64(&mut memory.bytes, down_desc + buffer_at, DOWN_DATA);
+        put_u32(&mut memory.bytes, down_desc + size_at, 32);
+        put_u32(&mut memory.bytes, down_desc + write_at, 0);
+        put_u32(&mut memory.bytes, down_desc + read_at, 7);
+        put_u32(
+            &mut memory.bytes,
+            down_desc + flags_at,
+            ChannelMode::BlockIfFull as u32,
+        );
+
+        let target = RttTarget {
+            is_64_bit: true,
+            memory_regions: vec![MemoryRegion::Ram(RamRegion {
+                name: None,
+                range: BASE..BASE + 0x2000,
+                cores: Vec::new(),
+                memory_ports: Vec::new(),
+                is_alias: false,
+                access: None,
+            })],
+        };
+
+        let mut rtt = Rtt::attach_at(&mut memory, &target, BASE).unwrap();
+        assert_eq!(rtt.up_channels().len(), 1);
+        assert_eq!(rtt.down_channels().len(), 1);
+
+        let mut buf = [0u8; 1];
+        let n = rtt
+            .up_channel(0)
+            .unwrap()
+            .read(&mut memory, &mut buf)
+            .unwrap();
+        assert_eq!((n, buf[0]), (1, 0xA1));
+        // A 64-bit store of RdOff also writes Flags.
+        assert_eq!(get_u32(&memory.bytes, up_desc + read_at), 1);
+        assert_eq!(get_u32(&memory.bytes, up_desc + write_at), 4);
+        assert_eq!(
+            get_u32(&memory.bytes, up_desc + flags_at),
+            ChannelMode::BlockIfFull as u32
+        );
+
+        let n = rtt
+            .down_channel(0)
+            .unwrap()
+            .write(&mut memory, &[0xB1])
+            .unwrap();
+        assert_eq!(n, 1);
+        // WrOff is only 4-byte aligned. A 64-bit store spills into RdOff.
+        assert_eq!(get_u32(&memory.bytes, down_desc + write_at), 1);
+        assert_eq!(get_u32(&memory.bytes, down_desc + read_at), 7);
+        assert_eq!(
+            get_u32(&memory.bytes, down_desc + flags_at),
+            ChannelMode::BlockIfFull as u32
+        );
+        assert_eq!(memory.bytes[(DOWN_DATA - BASE) as usize], 0xB1);
     }
 }
